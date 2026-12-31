@@ -38,9 +38,9 @@
   .pill.main:hover:not(:disabled) { background:#ffc46b; }
   .pill.on { background:var(--text); color:#111; }
   .pill.on:hover { background:var(--text); }
-  .sources { display:flex; gap:4px; padding:4px; border-radius:999px; background:var(--soft); }
-  .sources button { flex:1; padding:7px 10px; border-radius:999px; font-size:.82rem; font-weight:600; color:var(--dim); }
-  .sources button[aria-pressed="true"] { background:var(--accent); color:#1b1200; }
+  .sources, .seg { display:flex; gap:2px; padding:4px; border-radius:999px; background:var(--soft); }
+  .sources button, .seg button { flex:1 1 auto; padding:7px 6px; border-radius:999px; font-size:.8rem; font-weight:600; color:var(--dim); white-space:nowrap; }
+  .sources button[aria-pressed="true"], .seg button[aria-pressed="true"] { background:var(--accent); color:#1b1200; }
   .switch { display:inline-flex; align-items:center; gap:8px; font-size:.85rem; color:var(--dim); white-space:nowrap; flex:none; }
   .switch i { position:relative; width:36px; height:20px; border-radius:999px; background:var(--line); transition:background .15s; }
   .switch i::after { content:""; position:absolute; top:3px; left:3px; width:14px; height:14px; border-radius:50%; background:var(--text); transition:transform .15s; }
@@ -72,6 +72,14 @@
   #cardNote { margin-top:10px; }
   #checked { margin-top:4px; font-size:.75rem; }
   #login { margin-top:16px; padding:11px 22px; font-size:1rem; }
+  #statsPanel { text-align:left; }
+  #statsPanel .seg { margin-bottom:8px; }
+  #statsList { height:440px; margin-top:4px; overflow:auto; }
+  a.item { color:inherit; text-decoration:none; }
+  a.item:hover { background:var(--hover); }
+  .rank { width:18px; flex:none; text-align:right; font-size:.8rem; color:var(--dim); font-variant-numeric:tabular-nums; }
+  #statsProfile { display:block; margin-top:10px; text-align:center; font-size:.8rem; color:var(--dim); }
+  @media (max-width:360px) { .sources button { font-size:.72rem; padding:7px 2px; } .card { padding:14px; } }
 
   /* ---- the wide Spotify player ---- */
   #app { position:fixed; inset:0; display:grid; gap:8px; padding:8px; grid-template-columns:290px minmax(0,1fr) 320px; grid-template-rows:minmax(0,1fr) auto; grid-template-areas:"side main now" "bar bar bar"; }
@@ -224,6 +232,21 @@
     <p id="checked" class="dim"></p>
     <button id="login" class="pill main" hidden>Sign in with Spotify</button>
   </main>
+  <section id="statsPanel" class="card" aria-label="Your stats.fm stats" hidden>
+    <nav class="seg" id="statsKinds" aria-label="What to show">
+      <button data-kind="tracks" aria-pressed="true">Songs</button>
+      <button data-kind="artists" aria-pressed="false">Artists</button>
+      <button data-kind="albums" aria-pressed="false">Albums</button>
+      <button data-kind="recent" aria-pressed="false">Recent</button>
+    </nav>
+    <nav class="seg" id="statsRanges" aria-label="Time period">
+      <button data-range="weeks" aria-pressed="true">4 weeks</button>
+      <button data-range="months" aria-pressed="false">6 months</button>
+      <button data-range="lifetime" aria-pressed="false">All time</button>
+    </nav>
+    <div id="statsList"></div>
+    <a id="statsProfile" target="_blank" rel="noopener">Open on stats.fm</a>
+  </section>
   <aside id="cardPanel" class="card" aria-label="Details" hidden>
     <h2>Details</h2>
     <dl id="cardDetails"></dl>
@@ -308,6 +331,7 @@
 const DISCORD_ID    = "1445937163396190209";
 const LISTENBRAINZ  = "NotVladYT";
 const CLIENT_ID     = "9e9e59c18d374ddf8594a9f2a2c97d67";
+const STATSFM       = "31glt352knig337s7qcblln5lagi";
 // ======================================================
 
 // Read-only, plus playback. The only thing this page ever writes to is the "api saves" playlist.
@@ -1077,6 +1101,77 @@ async function fromListenBrainz() {
   };
 }
 
+/* ================= stats.fm ================= */
+// Public profile only, so no sign in. null means "nothing there" or "set to private".
+async function askStats(path) {
+  const res = await fresh("https://api.stats.fm/api/v1/users/" + encodeURIComponent(STATSFM) + path);
+  if (res.status === 204 || res.status === 403 || res.status === 404) return null;
+  if (!res.ok) throw new Error("stats.fm error " + res.status);
+  return res.json();
+}
+const spotifyLink = (kind, x) => x?.externalIds?.spotify?.[0]
+  ? "https://open.spotify.com/" + kind + "/" + x.externalIds.spotify[0] : "";
+const recentFirst = items => [...items].sort((a, b) => new Date(b.endTime) - new Date(a.endTime));
+
+async function fromStatsfm() {
+  const now = (await askStats("/streams/current"))?.item;
+  const last = now?.track ? null : recentFirst((await askStats("/streams/recent"))?.items || [])[0];
+  const t = now?.track || last?.track;
+  if (!t) return { note: "Nothing playing, and stats.fm has no recent songs yet." };
+  return {
+    song: t.name, artist: artists(t), art: t.albums?.[0]?.image || "",
+    url: spotifyLink("track", t) || "https://stats.fm/" + STATSFM,
+    live: Boolean(now?.isPlaying), position: now?.progressMs || 0, length: now ? t.durationMs : 0,
+    note: now ? (now.isPlaying ? "Listening now" : "Paused") : "Last played " + new Date(last.endTime).toLocaleString(),
+    details: [["Album", t.albums?.[0]?.name], ["Track length", t.durationMs ? clock(t.durationMs) : ""],
+      ["Explicit", t.explicit === undefined ? "" : t.explicit ? "Yes" : "No"],
+      ["Popularity", t.spotifyPopularity == null ? "" : t.spotifyPopularity + " / 100"], ["Device", now?.deviceName]]
+  };
+}
+
+let statsKind = "tracks", statsRange = "weeks", statsShown = "";
+const statsCache = new Map();   // one entry per list and time period
+
+function statsRow(entry, i) {
+  const kind = statsKind === "recent" ? "tracks" : statsKind;
+  const x = kind === "tracks" ? entry.track : kind === "artists" ? entry.artist : entry.album;
+  const link = spotifyLink(kind.slice(0, -1), x);
+  const row = el(link ? "a" : "div", "item");
+  if (link) { row.href = link; row.target = "_blank"; row.rel = "noopener"; }
+  let sub = kind === "artists" ? (x.genres || []).slice(0, 2).join(", ") || "Artist" : artists(x) || "Album";
+  if (statsKind === "recent") sub += " • " + new Date(entry.endTime).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  else if (entry.streams) sub += " • " + entry.streams + (entry.streams === 1 ? " play" : " plays");   // stats.fm Plus only
+  if (statsKind !== "recent") row.append(el("span", "rank", entry.position || i + 1));
+  row.append(picture((kind === "tracks" ? x.albums?.[0]?.image : x.image) || ""), two(x.name, sub));
+  return row;
+}
+
+function drawStats(items) {
+  $("statsList").replaceChildren(...(items.length ? items.map(statsRow)
+    : [el("p", "problem dim", "Nothing here yet. A new stats.fm account can take a while to fill up.")]));
+}
+
+async function loadStats() {
+  const kind = statsKind, key = kind === "recent" ? kind : kind + " " + statsRange;
+  const have = statsCache.get(key);
+  $("statsRanges").hidden = kind === "recent";
+  if (statsShown !== key) {
+    statsShown = key;
+    $("statsList").scrollTop = 0;
+    have ? drawStats(have.items) : $("statsList").replaceChildren(skRows(7));
+  }
+  if (have && Date.now() - have.at < (kind === "recent" ? 60000 : 600000)) return;
+  try {
+    const data = await askStats(kind === "recent" ? "/streams/recent" : "/top/" + kind + "?limit=25&range=" + statsRange);
+    const items = kind === "recent" ? recentFirst(data?.items || []) : data?.items || [];
+    statsCache.set(key, { at: Date.now(), items });
+    if (statsShown === key) drawStats(items);
+  } catch {
+    if (statsShown === key && !statsCache.has(key)) $("statsList").replaceChildren(
+      problem("Couldn't load this from stats.fm.", () => { statsShown = ""; loadStats(); }));
+  }
+}
+
 let tab = "discord", card = null, cardTimer, cardNumber = 0;
 
 function drawCard(data) {   // null means still loading
@@ -1097,6 +1192,7 @@ function drawCard(data) {   // null means still loading
   $("cardDetailsSkeleton").hidden = !loading;
   $("noDetails").hidden = loading || rows > 0;
   $("cardPanel").hidden = !showDetails;
+  $("statsPanel").hidden = tab !== "statsfm";
   $("login").hidden = !data?.signIn;
   $("glow").style.backgroundImage = data?.art ? "url(" + JSON.stringify(data.art) + ")" : "none";
   tick();
@@ -1107,8 +1203,9 @@ async function updateCard() {
   if (tab === "spotify") return;
   const mine = ++cardNumber, source = tab;
   if (!document.hidden) {
+    if (source === "statsfm") loadStats();
     try {
-      const data = await (source === "discord" ? fromDiscord() : fromListenBrainz());
+      const data = await { discord: fromDiscord, listenbrainz: fromListenBrainz, statsfm: fromStatsfm }[source]();
       if (mine !== cardNumber) return;
       drawCard(data);
       $("checked").textContent = "Checked " + new Date().toLocaleTimeString();
@@ -1156,7 +1253,7 @@ function openApp() {
   if (!viewOpened) openHome();
 }
 
-all(".sources").forEach(nav => nav.append(...[["discord", "Discord"], ["listenbrainz", "ListenBrainz"], ["spotify", "Spotify"]].map(([id, label]) => {
+all(".sources").forEach(nav => nav.append(...[["discord", "Discord"], ["listenbrainz", "ListenBrainz"], ["spotify", "Spotify"], ["statsfm", "stats.fm"]].map(([id, label]) => {
   const b = button("", label, () => { if (id !== tab) choose(id); });
   b.dataset.tab = id;
   return b;
@@ -1173,6 +1270,13 @@ all(".detailsToggle").forEach(b => b.onclick = () => {
   if (drawer) app.classList.toggle("shownow", showDetails);
   if (showDetails && !app.hidden) $("appDetails").scrollIntoView({ block: "nearest" });
 });
+for (const [nav, field] of [["statsKinds", "kind"], ["statsRanges", "range"]])
+  all("#" + nav + " button").forEach(b => b.onclick = () => {
+    if (field === "kind") statsKind = b.dataset.kind; else statsRange = b.dataset.range;
+    all("#" + nav + " button").forEach(x => x.setAttribute("aria-pressed", x === b));
+    loadStats();
+  });
+$("statsProfile").href = "https://stats.fm/" + STATSFM;
 all("[data-lib]").forEach(b => b.onclick = () => {
   shelf = b.dataset.lib;
   all("[data-lib]").forEach(x => x.classList.toggle("on", x === b));
@@ -1225,7 +1329,7 @@ setInterval(tick, 500);
 
 async function start() {
   const query = new URLSearchParams(location.search);
-  let first = ["discord", "listenbrainz", "spotify"].includes(store.get("tab")) ? store.get("tab") : "discord";
+  let first = ["discord", "listenbrainz", "spotify", "statsfm"].includes(store.get("tab")) ? store.get("tab") : "discord";
   let trouble = "";
   if (CAN_SIGN_IN && (query.has("code") || query.has("error"))) {   // coming back from Spotify
     first = "spotify";
