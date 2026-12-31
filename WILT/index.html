@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My Music</title>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { min-height:100vh; display:grid; place-items:center; padding:20px; background:#121015; color:#f4f1f7; font:16px/1.45 system-ui, sans-serif; text-align:center; }
+  main { width:min(100%, 360px); }
+  [hidden] { display:none !important; }
+  nav { display:flex; gap:6px; margin-bottom:18px; padding:4px; border-radius:999px; background:#1d1a22; }
+  nav button { flex:1; padding:9px 6px; font-size:.9rem; background:none; color:#a39cae; }
+  nav button[aria-pressed="true"] { background:#ffb545; color:#1b1200; }
+  img { width:100%; aspect-ratio:1; object-fit:cover; border-radius:16px; background:#1d1a22; }
+  h1 { font-size:1.4rem; margin-top:18px; overflow-wrap:anywhere; }
+  h1 a { color:inherit; text-decoration:none; }
+  h1 a:hover { text-decoration:underline; }
+  .dim { color:#a39cae; }
+  .times { display:flex; justify-content:space-between; margin-top:4px; font-variant-numeric:tabular-nums; font-weight:600; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:6px 16px; margin-top:16px; padding:14px; border-radius:14px; background:#1d1a22; font-size:.9rem; }
+  dt { color:#a39cae; text-align:left; }
+  dd { text-align:right; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+  progress { width:100%; height:6px; margin-top:18px; border:0; border-radius:3px; overflow:hidden; background:#322d3a; appearance:none; }
+  progress::-webkit-progress-bar { background:#322d3a; }
+  progress::-webkit-progress-value { background:#ffb545; }
+  progress::-moz-progress-bar { background:#ffb545; }
+  .controls { display:flex; justify-content:center; gap:12px; margin-top:16px; }
+  button { background:#ffb545; color:#1b1200; border:0; border-radius:999px; padding:12px 22px; font:600 1rem system-ui, sans-serif; cursor:pointer; }
+  button.quiet { background:none; color:#a39cae; font-weight:400; margin-top:22px; text-decoration:underline; }
+  button:focus-visible, a:focus-visible { outline:2px solid #ffb545; outline-offset:2px; }
+  #message { min-height:1.45em; margin-top:14px; color:#ffb545; }
+</style>
+</head>
+<body>
+<main>
+  <nav aria-label="Source">
+    <button data-tab="discord">Discord</button>
+    <button data-tab="listenbrainz">ListenBrainz</button>
+    <button data-tab="spotify">Spotify</button>
+  </nav>
+
+  <div id="track" hidden>
+    <img id="art" alt="">
+    <h1><a id="song" target="_blank" rel="noopener"></a></h1>
+    <p id="artist" class="dim"></p>
+    <progress id="bar" max="1" value="0" aria-label="Song progress"></progress>
+    <div id="times" class="times"><span id="elapsed"></span><span id="total"></span></div>
+  </div>
+  <p id="status" class="dim"></p>
+
+  <button id="login" hidden style="margin-top:16px">Sign in with Spotify</button>
+  <div id="controls" class="controls" hidden>
+    <button id="prev">Back</button>
+    <button id="toggle">Play</button>
+    <button id="next">Skip</button>
+  </div>
+  <dl id="details" hidden></dl>
+  <button id="logout" class="quiet" hidden>Sign out</button>
+
+  <p id="message" role="status"></p>
+</main>
+
+<script>
+// ====== YOUR SETTINGS (none of these are secret) ======
+const DISCORD_ID    = "1445937163396190209";
+const LISTENBRAINZ  = "NotVladYT";
+const CLIENT_ID = "9e9e59c18d374ddf8594a9f2a2c97d67";
+// ======================================================
+
+const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, "");
+const TOKEN_URL = "https://accounts.spotify.com/api/token";
+const $ = id => document.getElementById(id);
+const say = text => { $("message").textContent = text; };
+const store = {
+  get: k => { try { return localStorage.getItem("player_" + k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem("player_" + k, v); } catch {} },
+  del: k => { try { localStorage.removeItem("player_" + k); } catch {} }
+};
+
+// Spotify only accepts the address you registered: your own GitHub page, not a preview or frame
+const CAN_SIGN_IN = location.hostname.endsWith(".github.io") && window.top === window;
+
+let tab = "discord", now = null, timer, refreshing, ticket = 0;
+
+const random = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(48))))
+  .replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+
+async function login() {
+  const verifier = random(), state = random();
+  store.set("verifier", verifier);
+  store.set("state", state);
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challenge = btoa(String.fromCharCode(...new Uint8Array(hash)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+  location.href = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    client_id: CLIENT_ID, response_type: "code", redirect_uri: REDIRECT, state,
+    scope: "user-read-playback-state user-modify-playback-state",
+    code_challenge_method: "S256", code_challenge: challenge
+  });
+}
+
+async function getToken(params) {
+  const res = await fetch(TOKEN_URL, { method: "POST", body: new URLSearchParams({ client_id: CLIENT_ID, ...params }) });
+  const data = await res.json();
+  if (!res.ok) throw Object.assign(new Error(data.error_description || data.error), { code: data.error });
+  store.set("access", data.access_token);
+  store.set("expires", Date.now() + (data.expires_in - 60) * 1000);
+  if (data.refresh_token) store.set("refresh", data.refresh_token);
+}
+
+function signOut(why = "") {
+  ["access", "expires", "refresh", "verifier", "state"].forEach(store.del);
+  choose("spotify");
+  say(why);
+}
+
+async function api(path, method = "GET") {
+  if (Date.now() > Number(store.get("expires"))) {
+    refreshing ||= getToken({ grant_type: "refresh_token", refresh_token: store.get("refresh") })
+      .finally(() => { refreshing = null; });
+    await refreshing;
+  }
+  return fetch("https://api.spotify.com/v1/me/player" + path, {
+    method, headers: { Authorization: "Bearer " + store.get("access") }
+  });
+}
+
+const clock = ms => {
+  const t = Math.max(0, Math.floor(ms / 1000));
+  return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0");
+};
+const capital = text => text ? text[0].toUpperCase() + text.slice(1) : "";
+
+// Each source returns a song to show, or { note } when there is nothing
+async function fromDiscord() {
+  if (DISCORD_ID.startsWith("PASTE_")) return { note: "Add your Discord user ID to the settings in index.html." };
+  const body = await (await fetch("https://api.lanyard.rest/v1/users/" + DISCORD_ID)).json();
+  if (!body.success) return { note: "Lanyard can't see you. Join its Discord server and check your ID." };
+  const d = body.data, t = d.spotify;
+  const where = [["desktop", d.active_on_discord_desktop], ["mobile", d.active_on_discord_mobile], ["web", d.active_on_discord_web]]
+    .filter(x => x[1]).map(x => x[0]).join(", ");
+  const status = [["Discord status", d.discord_status === "dnd" ? "Do not disturb" : capital(d.discord_status)], ["Discord open on", capital(where)]];
+  if (!d.listening_to_spotify || !t) return { details: status, note: d.discord_status === "offline"
+    ? "You're offline or invisible on Discord." : "Not playing anything right now." };
+  return {
+    song: t.song, artist: t.artist, art: t.album_art_url,
+    url: t.track_id ? "https://open.spotify.com/track/" + t.track_id : "https://open.spotify.com",
+    live: true, note: "Listening now",
+    details: [["Album", t.album], ["Started at", new Date(t.timestamps.start).toLocaleTimeString()],
+      ["Ends at", new Date(t.timestamps.end).toLocaleTimeString()], ...status, ["Track ID", t.track_id]],
+    position: Date.now() - t.timestamps.start, length: t.timestamps.end - t.timestamps.start
+  };
+}
+
+async function fromListenBrainz() {
+  if (LISTENBRAINZ.startsWith("PASTE_")) return { note: "Add your ListenBrainz username to the settings in index.html." };
+  const name = encodeURIComponent(LISTENBRAINZ);
+  const get = async path => {
+    const res = await fetch("https://api.listenbrainz.org/1/user/" + name + path);
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error("ListenBrainz error");
+    return (await res.json()).payload;
+  };
+  const [current, past] = await Promise.all([get("/playing-now"), get("/listens?count=1")]);
+  if (!current || !past) return { note: "ListenBrainz has no user with that name." };
+  const live = current.listens[0], last = past.listens[0], listen = live || last;
+  if (!listen) return { note: "Nothing played yet." };
+
+  const m = listen.track_metadata;
+  // "Playing now" often has no cover, so borrow the last one if it's the same album
+  const same = last && last.track_metadata.release_name === m.release_name &&
+    last.track_metadata.artist_name === m.artist_name;
+  const map = m.mbid_mapping || (same ? last.track_metadata.mbid_mapping : null);
+  const info = m.additional_info || {};
+  const origin = info.origin_url || "";
+  const duration = info.duration_ms || (info.duration || 0) * 1000;
+  return {
+    song: m.track_name, artist: m.artist_name,
+    art: map?.caa_id && map?.caa_release_mbid
+      ? "https://coverartarchive.org/release/" + map.caa_release_mbid + "/" + map.caa_id + "-250.jpg" : "",
+    url: origin.startsWith("https://") ? origin : "https://listenbrainz.org/user/" + name,
+    live: Boolean(live),
+    note: live ? "Listening now" : "Last played " + new Date(last.listened_at * 1000).toLocaleString(),
+    details: [["Album", m.release_name], ["Track length", duration ? clock(duration) : ""],
+      ["Track number", info.tracknumber], ["Service", info.music_service_name || info.music_service],
+      ["Player", info.media_player], ["Sent by", info.submission_client]]
+  };
+}
+
+async function fromSpotify() {
+  if (!CAN_SIGN_IN) return { note: "Spotify controls only work on your GitHub page." };
+  if (!store.get("refresh")) return { note: "Private. Only approved accounts work.", signIn: true };
+  const res = await api("?additional_types=episode");
+  if (res.status === 204) return { note: "Nothing playing. Start a song in Spotify.", controls: true };
+  if (res.status === 401) { store.set("expires", 0); return null; }
+  if (res.status === 403) { signOut("This Spotify account isn't allowed to use this site."); return null; }
+  if (res.status === 429) return { note: "Spotify asked us to slow down.", controls: true, wait: (Number(res.headers.get("Retry-After")) || 30) * 1000 };
+  if (!res.ok) throw new Error("Spotify error");
+  const data = await res.json(), item = data.item, device = data.device || {};
+  if (!item) return { note: "Nothing to show (an ad or a private session?)", controls: true };
+  const images = item.album?.images || item.images || [];
+  return {
+    song: item.name,
+    artist: item.artists?.map(a => a.name).join(", ") || item.show?.name || "",
+    art: images[0]?.url || "",
+    url: item.external_urls?.spotify || "https://open.spotify.com",
+    live: data.is_playing, note: data.is_playing ? "Listening now" : "Paused",
+    position: data.progress_ms || 0, length: item.duration_ms, controls: true,
+    details: [["Album", item.album?.name], ["Released", item.album?.release_date],
+      ["Track number", item.track_number], ["Disc", item.disc_number], ["Explicit", item.explicit === undefined ? "" : item.explicit ? "Yes" : "No"],
+      ["Device", device.name], ["Device type", device.type], ["Volume", device.volume_percent == null ? "" : device.volume_percent + "%"],
+      ["Shuffle", data.shuffle_state ? "On" : "Off"], ["Repeat", { off: "Off", track: "This song", context: "On" }[data.repeat_state]],
+      ["Track ID", item.id]]
+  };
+}
+
+const sources = { discord: fromDiscord, listenbrainz: fromListenBrainz, spotify: fromSpotify };
+const pace = { discord: 5000, listenbrainz: 15000, spotify: 5000 };
+
+function render(data) {
+  now = data && { ...data, seenAt: Date.now() };
+  $("track").hidden = !data?.song;
+  if (data?.song) {
+    if (!data.art) $("art").removeAttribute("src");
+    else if ($("art").getAttribute("src") !== data.art) $("art").src = data.art;
+    $("art").hidden = !data.art;
+    $("song").textContent = data.song;
+    $("song").href = data.url;
+    $("artist").textContent = data.artist;
+    $("bar").hidden = !data.length;
+    $("times").hidden = !data.length;
+    $("total").textContent = data.length ? clock(data.length) : "";
+  }
+  $("status").textContent = data ? data.note : "Loading…";
+  const rows = (data?.details || []).filter(([, value]) => value || value === 0);
+  $("details").hidden = !rows.length;
+  $("details").replaceChildren(...rows.flatMap(([label, value]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = label; dd.textContent = value;
+    return [dt, dd];
+  }));
+  $("login").hidden = !data?.signIn;
+  $("controls").hidden = !data?.controls;
+  $("logout").hidden = !(tab === "spotify" && CAN_SIGN_IN && store.get("refresh"));
+  $("toggle").textContent = data?.live ? "Pause" : "Play";
+  tick();
+}
+
+function tick() {
+  if (!now?.length) return;
+  const at = Math.min(now.length, Math.max(0, now.position + (now.live ? Date.now() - now.seenAt : 0)));
+  $("bar").value = at / now.length;
+  $("elapsed").textContent = clock(at);
+}
+
+async function refresh() {
+  clearTimeout(timer);
+  const mine = ++ticket, source = tab;   // ignore answers that arrive after switching tabs
+  let wait = pace[source];
+  if (!document.hidden) {
+    try {
+      const data = await sources[source]();
+      if (mine !== ticket) return;
+      if (data) { render(data); wait = data.wait || wait; }
+    } catch (e) {
+      if (e.code === "invalid_grant") return signOut("Please sign in again.");
+      if (mine !== ticket) return;
+      $("status").textContent = "Connection problem. Trying again.";
+    }
+  }
+  timer = setTimeout(refresh, wait);
+}
+
+function choose(name) {
+  tab = name;
+  store.set("tab", name);
+  say("");
+  document.querySelectorAll("nav button").forEach(b => b.setAttribute("aria-pressed", b.dataset.tab === name));
+  render(null);
+  refresh();
+}
+
+async function control(path, method) {
+  say("");
+  try {
+    const res = await api(path, method);
+    if (res.status === 404) say("Open Spotify on a device and play something first.");
+    else if (!res.ok) say("Spotify wouldn't do that right now.");
+  } catch { say("Couldn't reach Spotify."); }
+  setTimeout(refresh, 600);   // give Spotify a moment to catch up
+}
+
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => choose(b.dataset.tab));
+$("login").onclick = login;
+$("logout").onclick = () => signOut();
+$("toggle").onclick = () => control(now?.live ? "/pause" : "/play", "PUT");
+$("next").onclick = () => control("/next", "POST");
+$("prev").onclick = () => control("/previous", "POST");
+setInterval(tick, 500);
+
+async function start() {
+  const query = new URLSearchParams(location.search);
+  let first = sources[store.get("tab")] ? store.get("tab") : "discord";
+  let problem = "";
+  if (CAN_SIGN_IN && (query.has("code") || query.has("error"))) {   // coming back from Spotify
+    first = "spotify";
+    history.replaceState(null, "", REDIRECT);
+    if (query.has("error") || query.get("state") !== store.get("state")) problem = "Sign in didn't finish. Try again.";
+    else try {
+      await getToken({ grant_type: "authorization_code", code: query.get("code"), redirect_uri: REDIRECT, code_verifier: store.get("verifier") });
+    } catch (e) { problem = "Sign in failed: " + e.message; }
+  }
+  choose(first);
+  say(problem);
+}
+start();
+</script>
+</body>
+</html>
